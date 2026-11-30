@@ -30,7 +30,7 @@ def subset_model(model: "Model", keep_ids: Iterable[str]) -> "Model":
         them, in the order the source had them.
 
     """
-    from cobra import Model
+    from cobra import Gene, Metabolite, Model, Reaction
     from cobra.core import Group
     from cobra.core.dictlist import DictList
 
@@ -54,14 +54,20 @@ def subset_model(model: "Model", keep_ids: Iterable[str]) -> "Model":
     subset = Model(model.id)
     subset.name = model.name
     subset.compartments = dict(model.compartments)
-    subset.annotation = deepcopy(model.annotation)
-    subset.notes = deepcopy(model.notes)
+    for attribute in ("annotation", "notes"):
+        try:
+            setattr(subset, attribute, deepcopy(getattr(model, attribute)))
+        except (AttributeError, TypeError, ValueError):
+            pass
     subset.add_reactions(copies)
 
     # The GPR is serialised as a string, so the genes are rebuilt by parsing
     # it and arrive carrying nothing but an identifier.
     for gene in subset.genes:
-        original = model.genes.get_by_id(gene.id)
+        try:
+            original = model.genes.get_by_id(gene.id)
+        except KeyError:
+            continue
         gene.name = original.name
         gene.annotation = deepcopy(original.annotation)
         gene.notes = deepcopy(original.notes)
@@ -69,20 +75,27 @@ def subset_model(model: "Model", keep_ids: Iterable[str]) -> "Model":
     for attribute in ("metabolites", "genes"):
         position = {obj.id: i for i, obj in enumerate(getattr(model, attribute))}
         current = list(getattr(subset, attribute))
-        setattr(
-            subset,
-            attribute,
-            DictList(sorted(current, key=lambda obj: position[obj.id])),
-        )
+        if all(obj.id in position for obj in current):
+            setattr(
+                subset,
+                attribute,
+                DictList(sorted(current, key=lambda obj: position[obj.id])),
+            )
 
     groups = []
-    for group in model.groups:
+    for group in getattr(model, "groups", []):
         members = []
         for member in group.members:
-            for container in (subset.reactions, subset.metabolites, subset.genes):
-                if member.id in container:
-                    members.append(container.get_by_id(member.id))
-                    break
+            if isinstance(member, Reaction):
+                container = subset.reactions
+            elif isinstance(member, Metabolite):
+                container = subset.metabolites
+            elif isinstance(member, Gene):
+                container = subset.genes
+            else:
+                container = None
+            if container is not None and member.id in container:
+                members.append(container.get_by_id(member.id))
         new_group = Group(group.id, name=group.name, members=members, kind=group.kind)
         new_group.annotation = deepcopy(group.annotation)
         new_group.notes = deepcopy(group.notes)
@@ -90,8 +103,14 @@ def subset_model(model: "Model", keep_ids: Iterable[str]) -> "Model":
     if groups:
         subset.add_groups(groups)
 
-    subset.solver = model.solver.interface
-    subset.tolerance = model.tolerance
+    try:
+        subset.solver = model.solver.interface
+    except (AttributeError, TypeError, ValueError):
+        pass
+    try:
+        subset.tolerance = model.tolerance
+    except (AttributeError, TypeError, ValueError):
+        pass
     coefficients = {
         subset.reactions.get_by_id(rxn.id): rxn.objective_coefficient
         for rxn in reactions
@@ -99,5 +118,8 @@ def subset_model(model: "Model", keep_ids: Iterable[str]) -> "Model":
     }
     if coefficients:
         subset.objective = coefficients
-    subset.objective.direction = model.objective.direction
+    try:
+        subset.objective.direction = model.objective.direction
+    except (AttributeError, TypeError, ValueError):
+        pass
     return subset

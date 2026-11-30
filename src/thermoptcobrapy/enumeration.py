@@ -5,54 +5,44 @@ sub-model and excludes each TIC it finds with a no-good cut, so the next
 solve has to produce a different one. It needs a real mixed-integer solver.
 
 It works on the cycle sub-model: exchanges shut, positive lower bounds
-released, so any non-zero flux left is cycling flux. It runs at a flux
-threshold of 1, since in a closed network the scale of a TIC is arbitrary and
-only the reactions involved and their relative flux coefficients matter.
+released, so any non-zero flux left is cycling flux.
 """
 
+import time
 from logging import getLogger
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
+import numpy as np
+from cobra.util.array import create_stoichiometric_matrix
 from optlang.interface import FEASIBLE, OPTIMAL
 from optlang.symbolics import Zero
 
+from ._copy import copy_model
 from ._orientation import flip_reverse_only, normalise_bounds
 from ._subset import subset_model
 from ._tic import consistent_reaction_ids, exchange_reaction_ids
+from ._validation import validate_positive_finite
+from .exceptions import ThermOptSolverError, ThermOptTimeLimitError
 
 if TYPE_CHECKING:
     from cobra.core import Model
 
 logger = getLogger(__name__)
 
-#: The flux threshold used throughout the enumerators. A cycle can be scaled
-#: freely, so this only sets the scale at which one is looked for.
+#: The default flux threshold used throughout the enumerator.
 CYCLE_TOL = 1.0
-#: Fluxes below ``CYCLE_TOL * SUPPORT_FRACTION`` are not part of the cycle.
+#: Fluxes below ``tol * SUPPORT_FRACTION`` are not part of the cycle.
 SUPPORT_FRACTION = 1e-3
-USABLE = frozenset({OPTIMAL, FEASIBLE})
+#: Integrality tolerance enforced during cycle enumeration MILPs.
+ENUM_INTEGRALITY = 1e-9
+#: Feasibility tolerance enforced during cycle enumeration MILPs.
+ENUM_FEASIBILITY = 1e-8
+USABLE_FEAS = frozenset({OPTIMAL, FEASIBLE})
 
 
 def _prepare_for_enumeration(model: "Model") -> "Model":
-    """Return the closed, oriented copy both enumerators start from.
-
-    Parameters
-    ----------
-    model : cobra.Model
-        The model to prepare. It is left unchanged.
-
-    Returns
-    -------
-    cobra.Model
-        A copy in which the reactions irreversible in the reverse direction
-        have been converted to forward irreversible reactions, every positive
-        lower bound released and the extreme bounds clamped. The exchanges
-        are left open: this is the model the returned TICs refer to, and it
-        is what the MATLAB keeps as ``modModel``. Closing the exchanges is a
-        separate step, done to the copy the search runs on.
-
-    """
-    working = model.copy()
+    """Return the oriented copy the enumerator starts from (`modModel`)."""
+    working = copy_model(model)
     flip_reverse_only(working)
     for reaction in working.reactions:
         lower, upper = reaction.bounds
@@ -63,21 +53,8 @@ def _prepare_for_enumeration(model: "Model") -> "Model":
 
 
 def _close_exchanges(model: "Model") -> "Model":
-    """Return a copy with every boundary reaction pinned shut.
-
-    Parameters
-    ----------
-    model : cobra.Model
-        The model to close. It is left unchanged.
-
-    Returns
-    -------
-    cobra.Model
-        A copy with no input or output of nutrients, so any non-zero flux it
-        can carry is cycling flux.
-
-    """
-    closed = model.copy()
+    """Return a copy with every boundary reaction pinned shut."""
+    closed = copy_model(model)
     exchanges = exchange_reaction_ids(closed)
     for reaction in closed.reactions:
         if reaction.id in exchanges:
@@ -98,13 +75,6 @@ def reaction_order(model: "Model") -> List[str]:
     list of str
         The reaction identifiers, smallest connected component first and
         model order within a component.
-
-    Notes
-    -----
-    Two reactions are connected when they share a metabolite. Taking the
-    small components first means the enumerators finish whole components
-    early and shrink the problem, rather than circling the largest one
-    throughout.
 
     """
     neighbours: Dict[str, Set[str]] = {rxn.id: set() for rxn in model.reactions}
@@ -138,26 +108,16 @@ def reaction_order(model: "Model") -> List[str]:
     ]
 
 
+def _can_force(reaction, direction: float, magnitude: float) -> bool:
+    """Return whether ``reaction``'s bounds admit flux in ``direction``."""
+    lower, upper = reaction.bounds
+    if direction > 0:
+        return max(magnitude, lower) <= upper
+    return -magnitude >= lower
+
+
 def _force(reaction, direction: float, magnitude: float) -> bool:
-    """Pin a reaction to carry flux in one direction, if it can.
-
-    Parameters
-    ----------
-    reaction : cobra.Reaction
-        The reaction to force.
-    direction : float
-        1 to force positive flux, -1 to force negative.
-    magnitude : float
-        The flux it has to reach.
-
-    Returns
-    -------
-    bool
-        False when the reaction's own bounds forbid that direction, in which
-        case nothing was changed and the caller should treat the problem as
-        infeasible rather than build it.
-
-    """
+    """Pin a reaction to carry flux in one direction, if it can."""
     lower, upper = reaction.bounds
     if direction > 0:
         wanted = max(magnitude, lower)
@@ -172,24 +132,29 @@ def _force(reaction, direction: float, magnitude: float) -> bool:
     return True
 
 
-def _support(fluxes: Dict[str, float], order: Sequence[str]) -> List[str]:
-    """Return the reactions carrying flux, in the given order.
-
-    Parameters
-    ----------
-    fluxes : dict of {str: float}
-        The flux of every reaction.
-    order : sequence of str
-        The order to report them in.
-
-    Returns
-    -------
-    list of str
-        The identifiers whose absolute flux reaches the support threshold.
-
-    """
-    cutoff = CYCLE_TOL * SUPPORT_FRACTION
+def _support(
+    fluxes: Dict[str, float], order: Sequence[str], tol: float = CYCLE_TOL
+) -> List[str]:
+    """Return the reactions carrying flux, in the given order."""
+    peak = max((abs(v) for v in fluxes.values()), default=0.0)
+    cutoff = (
+        max(1e-7, min(tol * SUPPORT_FRACTION, peak * 1e-6))
+        if peak > 0.0
+        else tol * SUPPORT_FRACTION
+    )
     return [rxn_id for rxn_id in order if abs(fluxes.get(rxn_id, 0.0)) >= cutoff]
+
+
+def _remaining_budget(deadline: Optional[float]) -> Optional[float]:
+    """Return remaining seconds until ``deadline``, raising if expired."""
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0.0:
+        raise ThermOptTimeLimitError(
+            "thermopt_enum_milp exceeded time_limit before completing TIC enumeration."
+        )
+    return left
 
 
 def _cycle_milp(
@@ -198,35 +163,21 @@ def _cycle_milp(
     direction: float,
     cuts: Sequence[Set[str]],
     minimise: bool,
-    time_limit: Optional[float] = None,
+    tol: float = CYCLE_TOL,
+    deadline: Optional[float] = None,
 ) -> Optional[Dict[str, float]]:
-    """Find a cycle through one reaction, excluding the cycles already found.
+    """Find a cycle through one reaction, excluding the cycles already found."""
+    budget = _remaining_budget(deadline)
 
-    Parameters
-    ----------
-    model : cobra.Model
-        The cycle sub-model. Left unchanged.
-    core_id : str
-        The reaction the cycle has to pass through.
-    direction : float
-        1 or -1, the direction it is forced in.
-    cuts : sequence of set of str
-        Cycles already found. Each becomes a no-good cut forbidding all of
-        its reactions from being active together, so the solver has to
-        produce something new.
-    minimise : bool
-        Whether to minimise the number of active reactions. False asks only
-        for feasibility, which is much cheaper and is used to find out
-        whether any cycle is left at all.
-    time_limit : float, optional
-        Seconds allowed for the solve (default None).
+    # A 1-reaction empty-stoichiometry cycle {core_id} already in cuts leaves
+    # no proper subset to branch on and excludes every superset.
+    if any(cut <= {core_id} for cut in cuts):
+        return None
 
-    Returns
-    -------
-    dict of {str: float} or None
-        The fluxes, or None when no cycle is left.
+    core_rxn = model.reactions.get_by_id(core_id)
+    if not _can_force(core_rxn, direction, tol):
+        return None
 
-    """
     prob = model.problem
     indicators: Dict[str, object] = {}
     to_add, coefficients = [], []
@@ -274,7 +225,7 @@ def _cycle_milp(
         coefficients.append((constraint, terms))
 
     with model:
-        if not _force(model.reactions.get_by_id(core_id), direction, CYCLE_TOL):
+        if not _force(model.reactions.get_by_id(core_id), direction, tol):
             return None
         model.add_cons_vars(to_add)
         model.solver.update()
@@ -288,16 +239,117 @@ def _cycle_milp(
                 {switch: 1.0 for switch in indicators.values()}
             )
         configuration = model.solver.configuration
-        previous = configuration.timeout
-        if time_limit is not None:
-            configuration.timeout = int(max(1, round(time_limit)))
+        previous_timeout = configuration.timeout
+        previous_integrality = previous_feasibility = None
+        try:
+            previous_integrality = configuration.tolerances.integrality
+            configuration.tolerances.integrality = ENUM_INTEGRALITY
+        except (AttributeError, ValueError):
+            pass
+        try:
+            previous_feasibility = configuration.tolerances.feasibility
+            if previous_feasibility < ENUM_FEASIBILITY:
+                configuration.tolerances.feasibility = ENUM_FEASIBILITY
+        except (AttributeError, ValueError):
+            pass
+        if budget is not None:
+            configuration.timeout = max(1, int(round(budget)))
         try:
             model.solver.optimize()
-            if model.solver.status not in USABLE:
+            status = model.solver.status
+            if status == "time_limit" or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
+                raise ThermOptTimeLimitError(
+                    "thermopt_enum_milp hit time_limit before proving whether "
+                    f"more TICs exist through {core_id!r}."
+                )
+            # Minimisation must reach OPTIMAL so composite unions of two TICs
+            # are never mistaken for an elementary TIC.
+            acceptable = {OPTIMAL} if minimise else USABLE_FEAS
+            if status not in acceptable:
                 return None
-            return {rxn.id: rxn.flux for rxn in model.reactions}
+
+            fluxes = {rxn.id: rxn.flux for rxn in model.reactions}
+            y_vals = {r: var.primal for r, var in indicators.items()}
+
+            # Audit binary integrality, core flux, and no-good cut compliance
+            # so defective MILP solvers (e.g. GLPK) fail loudly instead of
+            # looping indefinitely or returning non-cycles.
+            for r, yv in y_vals.items():
+                if min(abs(yv), abs(yv - 1.0)) > 1e-3:
+                    raise ThermOptSolverError(
+                        f"{type(model.solver).__module__} returned non-binary "
+                        f"indicator y[{r!r}]={yv:.4g} in thermopt_enum_milp. "
+                        "Use Gurobi or CPLEX.",
+                        status=status,
+                    )
+                rxn = model.reactions.get_by_id(r)
+                y_leak = max(1e-5, tol * SUPPORT_FRACTION * 0.5)
+                if yv < 0.5 and abs(fluxes[r]) > y_leak:
+                    raise ThermOptSolverError(
+                        f"{type(model.solver).__module__} returned flux "
+                        f"{fluxes[r]:.3g} on {r!r} with y=0. Use Gurobi or CPLEX.",
+                        status=status,
+                    )
+                if rxn.lower_bound >= 0.0 and fluxes[r] < -1e-5:
+                    raise ThermOptSolverError(
+                        f"{type(model.solver).__module__} violated lb on {r!r}.",
+                        status=status,
+                    )
+            if direction > 0 and fluxes[core_id] < tol * 0.99:
+                raise ThermOptSolverError(
+                    f"{type(model.solver).__module__} failed to drive {core_id!r} "
+                    f"to +{tol:g} (got {fluxes[core_id]:.3g}).",
+                    status=status,
+                )
+            if direction < 0 and fluxes[core_id] > -tol * 0.99:
+                raise ThermOptSolverError(
+                    f"{type(model.solver).__module__} failed to drive {core_id!r} "
+                    f"to -{tol:g} (got {fluxes[core_id]:.3g}).",
+                    status=status,
+                )
+            active_support = set(
+                _support(fluxes, [rxn.id for rxn in model.reactions], tol=tol)
+            )
+            for cut in cuts:
+                if cut <= active_support and not minimise:
+                    # In feasibility mode, active_support can be a union only if
+                    # at least one y in cut was 0 yet carried flux (already caught),
+                    # unless cut had no indicators.
+                    pass
+                if minimise and cut <= active_support:
+                    raise ThermOptSolverError(
+                        f"{type(model.solver).__module__} returned an excluded "
+                        f"cycle {sorted(cut)} despite its no-good cut. "
+                        "Use Gurobi or CPLEX.",
+                        status=status,
+                    )
+            if model.metabolites:
+                s_mat = np.asarray(
+                    create_stoichiometric_matrix(model, array_type="dense"),
+                    dtype=float,
+                )
+                v_vec = np.array([fluxes[rxn.id] for rxn in model.reactions])
+                if float(np.abs(s_mat @ v_vec).max()) > max(1e-4, 1e-4 * tol):
+                    raise ThermOptSolverError(
+                        f"{type(model.solver).__module__} returned a non-steady-state "
+                        "vector in thermopt_enum_milp.",
+                        status=status,
+                    )
+            return fluxes
         finally:
-            configuration.timeout = previous
+            configuration.timeout = previous_timeout
+            for attribute, value in (
+                ("integrality", previous_integrality),
+                ("feasibility", previous_feasibility),
+            ):
+                if value is None:
+                    continue
+                try:
+                    setattr(configuration.tolerances, attribute, value)
+                except (AttributeError, ValueError):
+                    pass
 
 
 def _tic_models(
@@ -305,43 +357,18 @@ def _tic_models(
     core_id: str,
     direction: float,
     cuts: List[Set[str]],
-    time_limit: Optional[float] = None,
+    tol: float = CYCLE_TOL,
+    deadline: Optional[float] = None,
 ) -> Tuple[List[List[str]], List[List[float]]]:
-    """Recursively pull out the cycles through one reaction.
-
-    Parameters
-    ----------
-    model : cobra.Model
-        The cycle sub-model. Left unchanged.
-    core_id : str
-        The reaction every cycle has to pass through.
-    direction : float
-        1 or -1.
-    cuts : list of set of str
-        Cycles already excluded. Extended as new ones are found.
-    time_limit : float, optional
-        Seconds per solve (default None).
-
-    Returns
-    -------
-    tuple of (list of list of str, list of list of float)
-        The cycles and their fluxes.
-
-    Notes
-    -----
-    Each round first asks whether any cycle survives the cuts, then asks for
-    the smallest one, then narrows the model to that cycle's reactions and
-    recurses. Narrowing is what keeps the minimisation cheap: the next solve
-    only sees a handful of reactions.
-
-    """
+    """Recursively pull out the cycles through one reaction."""
+    _remaining_budget(deadline)
     order = [rxn.id for rxn in model.reactions]
     feasible = _cycle_milp(
-        model, core_id, direction, cuts, minimise=False, time_limit=time_limit
+        model, core_id, direction, cuts, minimise=False, tol=tol, deadline=deadline
     )
     if feasible is None:
         return [], []
-    support = _support(feasible, order)
+    support = _support(feasible, order, tol=tol)
     if core_id not in support:
         return [], []
 
@@ -353,18 +380,19 @@ def _tic_models(
         direction,
         inner_cuts,
         minimise=True,
-        time_limit=time_limit,
+        tol=tol,
+        deadline=deadline,
     )
     if smallest is None:
         return [], []
-    cycle = _support(smallest, [rxn.id for rxn in narrowed.reactions])
-    if not cycle:
+    cycle = _support(smallest, [rxn.id for rxn in narrowed.reactions], tol=tol)
+    if core_id not in cycle:
         return [], []
 
     fluxes = [smallest[rxn_id] for rxn_id in cycle]
     cuts.append(set(cycle))
     deeper, deeper_flux = _tic_models(
-        narrowed, core_id, direction, cuts, time_limit=time_limit
+        narrowed, core_id, direction, cuts, tol=tol, deadline=deadline
     )
     return [cycle] + deeper, [fluxes] + deeper_flux
 
@@ -373,6 +401,7 @@ def thermopt_enum_milp(
     model: "Model",
     tol: float = CYCLE_TOL,
     time_limit: Optional[float] = None,
+    seed: Optional[int] = None,
 ) -> Tuple[List[List[str]], List[List[float]], List[str], "Model"]:
     """Enumerate all TICs of a model by mixed-integer programming.
 
@@ -381,29 +410,36 @@ def thermopt_enum_milp(
     model : cobra.Model
         The GEM to search. It is left unchanged.
     tol : float, optional
-        The flux threshold for the internal flux consistency check
-        (default 1).
+        The flux threshold for the internal flux consistency check and core
+        cycle activation (default 1).
     time_limit : float, optional
-        Seconds allowed for each solve (default None).
+        Total wall-clock seconds allowed for enumeration (default None).
+        Raises :class:`~thermoptcobrapy.ThermOptTimeLimitError` if exceeded
+        before enumeration finishes.
+    seed : int, optional
+        Optional seed for SPECTRA's consistency pre-checks (default None).
 
     Returns
     -------
     tuple of (list of list of str, list of list of float, list of str, cobra.Model)
         The TICs, the relative flux coefficient of each of their reactions
-        normalised so the smallest is 1, the superset of all reactions taking
-        part in a TIC, and the oriented working model the rest refer to (the
-        MATLAB's ``modModel``).
-
-    Notes
-    -----
-    Minimising the number of active reactions yields the TICs themselves,
-    rather than a TIC plus whatever else the solver happened to leave
-    switched on. Requires a real mixed-integer solver: Gurobi or CPLEX.
+        normalised so the smallest magnitude is 1, the superset of all
+        reactions taking part in a TIC, and the oriented working model
+        (``modModel``).
 
     """
+    tol = validate_positive_finite(tol, "tol")
+    deadline = None
+    if time_limit is not None:
+        time_limit = validate_positive_finite(time_limit, "time_limit")
+        deadline = time.monotonic() + time_limit
+
     working = _prepare_for_enumeration(model)
+    if not working.reactions:
+        return [], [], [], working
+
     closed = _close_exchanges(working)
-    cycling = consistent_reaction_ids(closed, tol)
+    cycling = consistent_reaction_ids(closed, tol, seed=seed)
     if not cycling:
         return [], [], [], working
 
@@ -415,48 +451,44 @@ def thermopt_enum_milp(
     directions: List[List[float]] = []
 
     while pending:
+        _remaining_budget(deadline)
         head = pending[0]
         reversible = {rxn.id for rxn in search.reactions if rxn.lower_bound < 0.0}
         cuts: List[Set[str]] = []
 
-        # Each pass narrows to the cycle it finds, so a pass can only reach
-        # cycles inside that one. Repeating on the full model with the cuts
-        # accumulated is what reaches the rest.
-        forward_cycles: List[List[str]] = []
+        forward_cycles: List[Tuple[List[str], List[float]]] = []
         while True:
             found, found_flux = _tic_models(
-                search, head, 1.0, cuts, time_limit=time_limit
+                search, head, 1.0, cuts, tol=tol, deadline=deadline
             )
             if not found:
                 break
             for cycle, flux in zip(found, found_flux):
+                normed = _normalise(flux)
                 cycles.append(cycle)
-                directions.append(_normalise(flux))
-                forward_cycles.append(cycle)
+                directions.append(normed)
+                forward_cycles.append((cycle, normed))
 
-        # A cycle made entirely of reversible reactions runs backwards too,
-        # so its mirror is recorded rather than searched for, and it is the
-        # only thing the reverse pass has to be told to avoid.
         reverse_cuts: List[Set[str]] = []
-        for cycle in forward_cycles:
+        for cycle, normed in forward_cycles:
             if set(cycle) <= reversible:
-                position = cycles.index(cycle)
                 cycles.append(list(cycle))
-                directions.append([-value for value in directions[position]])
+                directions.append([-value for value in normed])
                 reverse_cuts.append(set(cycle))
 
-        while True:
-            found, found_flux = _tic_models(
-                search, head, -1.0, reverse_cuts, time_limit=time_limit
-            )
-            if not found:
-                break
-            for cycle, flux in zip(found, found_flux):
-                cycles.append(cycle)
-                directions.append(_normalise(flux))
+        if head in reversible:
+            while True:
+                found, found_flux = _tic_models(
+                    search, head, -1.0, reverse_cuts, tol=tol, deadline=deadline
+                )
+                if not found:
+                    break
+                for cycle, flux in zip(found, found_flux):
+                    cycles.append(cycle)
+                    directions.append(_normalise(flux))
 
         search.reactions.get_by_id(head).bounds = (0.0, 0.0)
-        still = consistent_reaction_ids(search, tol)
+        still = consistent_reaction_ids(search, tol, seed=seed)
         search = subset_model(search, still)
         pending = [rxn_id for rxn_id in pending if rxn_id in still]
         logger.debug("%d reactions left to enumerate", len(pending))
@@ -466,19 +498,7 @@ def thermopt_enum_milp(
 
 
 def _normalise(fluxes: Sequence[float]) -> List[float]:
-    """Scale a cycle's fluxes so the smallest magnitude is one.
-
-    Parameters
-    ----------
-    fluxes : sequence of float
-        The flux through each reaction of a cycle.
-
-    Returns
-    -------
-    list of float
-        The same proportions, scaled.
-
-    """
+    """Scale a cycle's fluxes so the smallest magnitude is one."""
     smallest = min(abs(value) for value in fluxes)
     if smallest == 0.0:
         return list(fluxes)

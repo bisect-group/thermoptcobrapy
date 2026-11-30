@@ -10,28 +10,32 @@ Each entry point in the MATLAB package opens with the same two steps:
     model.ub(IrR) = -1*model.lb(IrR);
     model.lb(IrR) = -1*temp;
 
-    temp1 = max(abs(model.lb));         % normalise the extreme bounds to 1000
+    temp1 = max(abs(model.lb));         % normalise extreme bounds to max 1000
     temp2 = max(abs(model.ub));
     model.lb(abs(model.lb)==temp1) = sign(model.lb(abs(model.lb)==temp1))*1000;
     model.ub(abs(model.ub)==temp2) = sign(model.ub(abs(model.ub)==temp2))*1000;
 
-The first is a change of variables: negating a reaction's column and negating
-its flux cancel out, so the network is unchanged and afterwards nothing is
-restricted to negative flux. Every later step is then free to read "carries
-flux" as "carries positive flux".
+The first is a change of variables: negating a reaction's column, negating its
+objective coefficient, and swapping/negating its bounds leave the network and
+objective unchanged while ensuring no active reaction is restricted to
+negative flux.
 
-The second is narrower than it looks. It does not rescale the model: it finds
-the single largest bound magnitude and clamps only the reactions that attain
-it to 1000. Reactions at 999 are left alone. That is what the MATLAB does, so
-that is what this does.
+The second clamps extreme default bounds exceeding ``BOUND_NORM`` (such as
+``10000``, ``1000000``, or ``inf``) down to ``BOUND_NORM`` without inflating
+models whose bounds are already smaller than ``BOUND_NORM`` or corrupting
+forced positive lower bounds.
 """
 
+import math
 from typing import TYPE_CHECKING, List, Tuple
+
+from ._copy import copy_model
+from .exceptions import ThermOptValueError
 
 if TYPE_CHECKING:
     from cobra.core import Model
 
-#: The magnitude the extreme bounds are clamped to.
+#: The magnitude extreme default bounds exceeding 1000 are clamped to.
 BOUND_NORM = 1000.0
 
 
@@ -51,29 +55,42 @@ def flip_reverse_only(model: "Model") -> List[str]:
     Notes
     -----
     A reaction qualifies when its upper bound is at most zero and its lower
-    bound is below zero, which is the MATLAB's ``model.ub<=0`` restricted to
-    the reactions that can actually carry flux. A reaction pinned shut at
-    ``(0, 0)`` is left alone: flipping it would be a no-op that still
-    rewrites its stoichiometry.
+    bound is strictly below zero, which is the MATLAB's ``model.ub<=0``
+    restricted to reactions that can actually carry flux. A reaction pinned
+    shut at ``(0, 0)`` is left alone. Any non-zero linear objective
+    coefficient on a flipped reaction is negated so the oriented model
+    optimises the identical objective.
 
     """
     flipped = []
+    obj_updates = {}
     for reaction in model.reactions:
-        if reaction.upper_bound > 0.0 or reaction.lower_bound >= 0.0:
+        lower, upper = reaction.bounds
+        if math.isnan(lower) or math.isnan(upper) or lower > upper:
+            raise ThermOptValueError(
+                f"Reaction {reaction.id!r} has invalid bounds ({lower}, {upper})."
+            )
+        if upper > 0.0 or lower >= 0.0:
             continue
+        coeff = reaction.objective_coefficient
+        if coeff:
+            obj_updates[reaction] = -coeff
         # Adding -2x the current coefficients leaves -x of each behind.
         reaction.add_metabolites(
             {met: -2.0 * coef for met, coef in reaction.metabolites.items()},
             combine=True,
         )
-        lower, upper = reaction.bounds
         reaction.bounds = (-upper, -lower)
         flipped.append(reaction.id)
+
+    for reaction, new_coeff in obj_updates.items():
+        reaction.objective_coefficient = new_coeff
+
     return flipped
 
 
 def normalise_bounds(model: "Model") -> None:
-    """Clamp the largest bound magnitudes to ``BOUND_NORM``, in place.
+    """Clamp extreme bound magnitudes exceeding ``BOUND_NORM`` down to 1000.
 
     Parameters
     ----------
@@ -82,27 +99,48 @@ def normalise_bounds(model: "Model") -> None:
 
     Notes
     -----
-    Only the reactions attaining the maximum are touched, separately for the
-    lower and the upper bounds, and a bound of exactly zero is never given a
-    sign. Both bounds of a reaction are written together, so the model never
-    passes through a state where the lower bound exceeds the upper one.
+    Only reactions attaining the maximum negative lower bound magnitude (when
+    that maximum exceeds ``BOUND_NORM``, or is ``-inf``) and reactions
+    attaining the maximum positive upper bound (when that maximum exceeds
+    ``BOUND_NORM``, or is ``+inf``) are clamped to ``BOUND_NORM``. Models whose
+    bounds are already within ``[-BOUND_NORM, BOUND_NORM]`` and forced positive
+    lower bounds (such as ATPM maintenance) are left untouched.
 
     """
-    lowers = [rxn.lower_bound for rxn in model.reactions]
-    uppers = [rxn.upper_bound for rxn in model.reactions]
-    if not lowers:
+    if not model.reactions:
         return
-    max_lower = max(abs(value) for value in lowers)
-    max_upper = max(abs(value) for value in uppers)
+
+    finite_neg_lowers = [
+        abs(rxn.lower_bound)
+        for rxn in model.reactions
+        if rxn.lower_bound < 0.0 and math.isfinite(rxn.lower_bound)
+    ]
+    finite_pos_uppers = [
+        rxn.upper_bound
+        for rxn in model.reactions
+        if rxn.upper_bound > 0.0 and math.isfinite(rxn.upper_bound)
+    ]
+    max_lower = max(finite_neg_lowers, default=0.0)
+    max_upper = max(finite_pos_uppers, default=0.0)
 
     for reaction in model.reactions:
         lower, upper = reaction.bounds
-        if max_lower and abs(lower) == max_lower:
-            lower = (1.0 if lower > 0 else -1.0) * BOUND_NORM
-        if max_upper and abs(upper) == max_upper:
-            upper = (1.0 if upper > 0 else -1.0) * BOUND_NORM
-        if (lower, upper) != reaction.bounds:
-            reaction.bounds = (min(lower, upper), max(lower, upper))
+        new_lower, new_upper = lower, upper
+
+        if lower < 0.0 and (
+            math.isinf(lower)
+            or (max_lower > BOUND_NORM and abs(lower) == max_lower)
+        ):
+            new_lower = -BOUND_NORM
+
+        if upper > 0.0 and (
+            math.isinf(upper)
+            or (max_upper > BOUND_NORM and upper == max_upper)
+        ):
+            new_upper = max(new_lower, BOUND_NORM)
+
+        if (new_lower, new_upper) != (lower, upper):
+            reaction.bounds = (new_lower, new_upper)
 
 
 def prepare(model: "Model") -> Tuple["Model", List[str]]:
@@ -117,13 +155,12 @@ def prepare(model: "Model") -> Tuple["Model", List[str]]:
     -------
     tuple of (cobra.Model, list of str)
         A copy in which the reactions irreversible in the reverse direction
-        have been converted to forward irreversible reactions and the extreme
-        bounds clamped, plus the identifiers of the reactions that were
-        converted. The copy is the ``modModel`` the MATLAB returns, and
-        results refer to it rather than to the model that was passed in.
+        have been converted to forward irreversible reactions and extreme
+        bounds exceeding ``BOUND_NORM`` clamped, plus the identifiers of the
+        reactions that were converted.
 
     """
-    working = model.copy()
+    working = copy_model(model)
     flipped = flip_reverse_only(working)
     normalise_bounds(working)
     return working, flipped

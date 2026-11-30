@@ -1,19 +1,17 @@
 Installation
 ============
 
-Every internal consistency check this package runs goes through
-`spectra-cobra <https://github.com/bisect-group/spectra-cobra>`_, so it is a
-required dependency rather than an optional one. It is not published on
-PyPI, so clone and install it first:
+Every internal consistency check this package runs uses
+``cobra.flux_analysis.spectra_cc`` from
+`cobrapy <https://github.com/opencobra/cobrapy>`_ (currently on its ``devel``
+branch until the next PyPI release), so no separate ``spectra-cobra`` package
+is needed:
 
 .. code-block:: bash
 
-   git clone https://github.com/bisect-group/spectra-cobra.git
-   cd spectra-cobra
-   pip install -e .
-   cd ..
+   pip install "git+https://github.com/opencobra/cobrapy.git@devel"
 
-Then thermoptcobrapy itself:
+Then install ``thermoptcobrapy``:
 
 .. code-block:: bash
 

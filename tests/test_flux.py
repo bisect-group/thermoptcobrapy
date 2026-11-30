@@ -1,5 +1,6 @@
 """Test the removal of cycling from a flux distribution."""
 
+import pandas as pd
 import pytest
 
 from thermoptcobrapy import cycling_removed, thermopt_flux
@@ -14,16 +15,41 @@ def test_a_fully_cycling_distribution_is_zeroed():
 
 
 def test_only_the_cycling_part_is_removed():
-    """Test that the correction stops at the least-carrying reaction.
-
-    Taking more would push that reaction through zero into the opposite
-    direction, which would be inventing flux rather than removing it.
-
-    """
+    """Test that the correction stops at the least-carrying reaction."""
     fluxes = {"R1": 7.0, "R2": 5.0, "R3": 6.0}
     corrected = thermopt_flux(fluxes, [["R1", "R2", "R3"]], [[1.0, 1.0, 1.0]])
 
     assert corrected == {"R1": 2.0, "R2": 0.0, "R3": 1.0}
+
+
+def test_non_unit_stoichiometry_cycle_does_not_reverse_reactions():
+    """Scale must be min(|v_i| / |d_i|), not |v_argmin| / |d_argmin|."""
+    # Throughput [0.5, 0.0, 0.5] + 1.5 * TIC [1.0, 2.0, 1.0] = [2.0, 3.0, 2.0].
+    # Old code picked argmin(|v|) = R1 (2.0), subtracted 2.0 * [1, 2, 1], and
+    # pushed R2 to -1.0! Correct scaling is min(2/1, 3/2, 2/1) = 1.5.
+    fluxes = {"R1": 2.0, "R2": 3.0, "R3": 2.0}
+    corrected = thermopt_flux(fluxes, [["R1", "R2", "R3"]], [[1.0, 2.0, 1.0]])
+
+    assert corrected == {"R1": 0.5, "R2": 0.0, "R3": 0.5}
+
+
+def test_dataframe_batch_flux_removal():
+    """Test vectorised TIC removal over a samples x reactions DataFrame."""
+    samples = pd.DataFrame(
+        [
+            {"R1": 2.0, "R2": 3.0, "R3": 2.0, "R4": 10.0},
+            {"R1": 5.0, "R2": -1.0, "R3": 5.0, "R4": 4.0},
+        ]
+    )
+    corrected = thermopt_flux(samples, [["R1", "R2", "R3"]], [[1.0, 2.0, 1.0]])
+
+    assert isinstance(corrected, pd.DataFrame)
+    assert list(corrected.iloc[0]) == [0.5, 0.0, 0.5, 10.0]
+    assert list(corrected.iloc[1]) == [5.0, -1.0, 5.0, 4.0]
+
+    removed = cycling_removed(samples, corrected)
+    assert list(removed.columns) == ["R1", "R2", "R3"]
+    assert list(removed.iloc[0]) == [1.5, 3.0, 1.5]
 
 
 def test_a_cycle_not_being_run_is_left_alone():

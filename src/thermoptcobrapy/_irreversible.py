@@ -1,16 +1,13 @@
 """Splitting reversible reactions into a forward and a reverse half.
 
-ThermOptCC needs this when it is asked for directions rather than a plain
-blocked/unblocked verdict. Working on the split model lets each direction be
-tested on its own: the search drops a reaction from the core as soon as it is
-shown to carry flux, so without the split a reaction proved to run forward
-would never be asked whether it can also run backward.
-
-cobrapy used to ship ``convert_to_irreversible`` and no longer does, so the
-part ThermOpt needs is kept here.
+cobrapy used to ship ``convert_to_irreversible`` and no longer does, so a
+clean copy-based equivalent is provided here for callers and utilities that
+operate on split irreversible networks.
 """
 
 from typing import TYPE_CHECKING, Dict, List, Tuple
+
+from ._copy import copy_model
 
 if TYPE_CHECKING:
     from cobra.core import Model
@@ -38,7 +35,7 @@ def convert_to_irreversible(model: "Model") -> Tuple["Model", Dict[str, List[str
     """
     from cobra.core import Reaction
 
-    split = model.copy()
+    split = copy_model(model)
     mapping: Dict[str, List[str]] = {}
     new_halves = []
 

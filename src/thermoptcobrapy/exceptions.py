@@ -1,8 +1,14 @@
 """The errors ThermOpt raises."""
 
+from typing import Optional
+
 
 class ThermOptError(Exception):
     """Base class for every error this package raises."""
+
+
+class ThermOptValueError(ThermOptError, ValueError):
+    """An invalid parameter or malformed input was supplied."""
 
 
 class ThermOptSolverError(ThermOptError):
@@ -17,7 +23,7 @@ class ThermOptSolverError(ThermOptError):
 
     """
 
-    def __init__(self, message: str, status: str = None) -> None:
+    def __init__(self, message: str, status: Optional[str] = None) -> None:
         super().__init__(message)
         self.status = status
 

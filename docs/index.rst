@@ -64,6 +64,12 @@ What is in the package
    * - :doc:`functions/thermoptics`
      - Constructs a thermodynamically consistent context-specific model
        (CSM)
+   * - :doc:`functions/localgini`
+     - Quantifies transcriptomic variability via LocalGini to extract core
+       reactions and reaction importance scores
+   * - :doc:`functions/sampling`
+     - Samples the non-convex loopless flux space via ADSB-ThermOptFlux,
+       ll-ACHRB, or Hit-and-Run
 
 Which function do I want?
 -------------------------
@@ -102,6 +108,8 @@ Citation
    functions/enumeration
    functions/thermopt_flux
    functions/thermoptics
+   functions/localgini
+   functions/sampling
 
 .. toctree::
    :maxdepth: 2
